@@ -30,14 +30,20 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Form
 from pydantic import BaseModel, Field
 import asyncio
 
-# Try to import GDAL - make it optional so server can start without it
+# Try to import pyogrio - make it optional so server can start without it
+import numpy as np
+import shapely
+from pyproj import CRS, Transformer
+
 try:
-    from osgeo import gdal, ogr
+    import pyogrio
+    from pyogrio.errors import DataLayerError, DataSourceError
     GDAL_AVAILABLE = True
 except ImportError:
     GDAL_AVAILABLE = False
-    gdal = None
-    ogr = None
+    pyogrio = None
+    DataLayerError = Exception
+    DataSourceError = Exception
 
 # Setup logger
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -47,6 +53,11 @@ router = APIRouter(prefix="/file-upload", tags=["File Upload"])
 
 # Maximum number of features allowed
 MAX_FEATURES = 500
+
+_UNRECOGNIZED_FORMAT_DETAIL = (
+    "Failed to open file. Could not recognize the file format. "
+    "Supported formats include: GeoJSON, Shapefile, KML, KMZ, GPX, and other GDAL-supported vector formats."
+)
 
 
 class FeatureInfo(BaseModel):
@@ -74,32 +85,37 @@ class FileProcessingResponse(BaseModel):
 
 def extract_and_find_shapefile(zip_path: str) -> str:
     """
-    Extract ZIP file and find the .shp file inside.
-    
+    Extract ZIP file safely and return the extraction root directory.
+
     Args:
         zip_path: Path to the ZIP file
-        
+
     Returns:
-        Path to the .shp file or the directory containing shapefile components
+        Path to the temporary root directory containing extracted files
     """
     extract_dir = tempfile.mkdtemp()
-    
+    real_extract_dir = os.path.realpath(extract_dir)
+
     try:
         with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+            for member in zip_ref.infolist():
+                target_path = os.path.realpath(os.path.join(extract_dir, member.filename))
+                if os.path.commonpath([real_extract_dir, target_path]) != real_extract_dir:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Invalid ZIP file path"
+                    )
             zip_ref.extractall(extract_dir)
-        
-        # Find .shp file in the extracted directory
-        for root, dirs, files in os.walk(extract_dir):
-            for file in files:
-                if file.lower().endswith('.shp'):
-                    shp_path = os.path.join(root, file)
-                    # Return the directory containing the shapefile (GDAL needs all components)
-                    return os.path.dirname(shp_path)
-        
-        # If no .shp found, return the extract directory (might have shapefile at root)
+
         return extract_dir
-        
+
+    except HTTPException:
+        if os.path.exists(extract_dir):
+            shutil.rmtree(extract_dir, ignore_errors=True)
+        raise
     except zipfile.BadZipFile:
+        if os.path.exists(extract_dir):
+            shutil.rmtree(extract_dir, ignore_errors=True)
         raise HTTPException(
             status_code=400,
             detail="Invalid ZIP file format"
@@ -114,200 +130,246 @@ def extract_and_find_shapefile(zip_path: str) -> str:
         )
 
 
+def _resolve_target_path(file_path: str, is_directory: bool) -> str:
+    """Resolve the geospatial file path, finding the first .shp file inside a directory."""
+    if not is_directory:
+        return file_path
+
+    for root, dirs, files in os.walk(file_path):
+        dirs[:] = sorted(d for d in dirs if d != "__MACOSX")
+        for filename in sorted(files):
+            if filename.lower().endswith(".shp"):
+                return os.path.join(root, filename)
+
+    raise HTTPException(
+        status_code=400,
+        detail="No .shp file found in the directory"
+    )
+
+
+def _select_layer_and_info(target_path: str) -> tuple[int, Dict[str, Any]]:
+    """Open vector metadata with pyogrio and select the first non-empty layer (or layer 0)."""
+    try:
+        layers = pyogrio.list_layers(target_path)
+    except (DataSourceError, DataLayerError):
+        raise HTTPException(status_code=400, detail=_UNRECOGNIZED_FORMAT_DETAIL)
+
+    if len(layers) == 0:
+        raise HTTPException(status_code=400, detail="No layers found in file")
+
+    try:
+        # force_feature_count=True is required because KML/KMZ/GPX report -1 otherwise.
+        info = pyogrio.read_info(target_path, layer=0, force_feature_count=True)
+    except (DataSourceError, DataLayerError):
+        raise HTTPException(status_code=400, detail=_UNRECOGNIZED_FORMAT_DETAIL)
+
+    if int(info["features"]) == 0 and len(layers) > 1:
+        for layer_idx in range(1, len(layers)):
+            cand = pyogrio.read_info(target_path, layer=layer_idx, force_feature_count=True)
+            if int(cand["features"]) > 0:
+                return layer_idx, cand
+
+    return 0, info
+
+
+def _build_wgs84_transformer(raw_crs: Any) -> Optional[Transformer]:
+    """Build a pyproj Transformer to WGS84 (EPSG:4326) when source CRS differs."""
+    if not raw_crs:
+        logger.warning("No spatial reference system found in layer - coordinates may need manual transformation")
+        return None
+
+    try:
+        source_crs = CRS.from_user_input(raw_crs)
+        target_crs = CRS.from_epsg(4326)
+        logger.info(f"Source SRS detected: {source_crs.to_string()[:200]}...")
+        # .equals() treats OGC:CRS84 as equivalent to EPSG:4326.
+        if source_crs.equals(target_crs):
+            logger.info("Source SRS is already WGS84, no transformation needed")
+            return None
+
+        transformer = Transformer.from_crs(source_crs, target_crs, always_xy=True)
+        logger.info("Coordinate transformation created successfully")
+        return transformer
+    except Exception as e:
+        logger.warning(f"Failed to create coordinate transformation: {str(e)}")
+        return None
+
+
+def _reproject_geometry(geom: shapely.Geometry, transformer: Transformer) -> shapely.Geometry:
+    """Reproject a Shapely 2D or 3D geometry to WGS84 while preserving any Z coordinate."""
+    def _transform_coords(coords: np.ndarray) -> np.ndarray:
+        if len(coords) == 0:
+            return coords
+        xs, ys = transformer.transform(coords[:, 0], coords[:, 1])
+        out = coords.copy()
+        out[:, 0] = xs
+        out[:, 1] = ys
+        return out
+
+    return shapely.transform(geom, _transform_coords, include_z=True)
+
+
+def _normalize_field_value(
+    value: Any,
+    ogr_type: Optional[str] = None,
+    ogr_subtype: Optional[str] = None,
+) -> Any:
+    """Convert pyogrio/NumPy values to JSON-safe native Python types."""
+    if value is None:
+        return None
+    if isinstance(value, np.datetime64):
+        return None if np.isnat(value) else str(value)
+    if isinstance(value, (float, np.floating)):
+        if np.isnan(value) or np.isinf(value):
+            return None
+        if ogr_subtype == "OFSTBoolean":
+            return bool(int(value))
+        if ogr_type in ("OFTInteger", "OFTInteger64"):
+            return int(value)
+        return float(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        if ogr_subtype == "OFSTBoolean":
+            return bool(value)
+        return int(value)
+    if isinstance(value, np.ndarray):
+        return [_normalize_field_value(v) for v in value.tolist()]
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def _validate_geometry_coords(geometry_json: Dict[str, Any]) -> None:
+    """Validate that all coordinates in a GeoJSON geometry fall within WGS84 bounds."""
+    def _check_pair(lon: Any, lat: Any, is_point: bool = False) -> None:
+        if not (-180 <= lon <= 180) or not (-90 <= lat <= 90):
+            if is_point:
+                logger.error(f"Invalid Point coordinates: lon={lon}, lat={lat}")
+                detail = (
+                    f"Invalid coordinates detected (lon={lon}, lat={lat}). "
+                    "The file may be in a projected coordinate system that GDAL could not automatically transform. "
+                    "Please ensure your shapefile includes a .prj file with projection information."
+                )
+            else:
+                detail = (
+                    f"Invalid coordinates detected (lon={lon}, lat={lat}). "
+                    "The file appears to be in a projected coordinate system that GDAL could not automatically transform to WGS84. "
+                    "Please ensure your shapefile includes a .prj file with projection information, or convert the file to WGS84 (EPSG:4326) before uploading."
+                )
+            raise HTTPException(status_code=400, detail=detail)
+
+    def _validate_coords(coords_list: Any) -> None:
+        for coord in coords_list:
+            if isinstance(coord, (list, tuple)):
+                if len(coord) >= 2 and isinstance(coord[0], (int, float)) and isinstance(coord[1], (int, float)):
+                    _check_pair(coord[0], coord[1])
+                elif coord and isinstance(coord[0], (list, tuple)):
+                    _validate_coords(coord)
+
+    geom_type = geometry_json.get("type")
+    if geom_type == "Point":
+        coords = geometry_json.get("coordinates", [])
+        if len(coords) >= 2 and isinstance(coords[0], (int, float)) and isinstance(coords[1], (int, float)):
+            _check_pair(coords[0], coords[1], is_point=True)
+    elif geom_type in ["LineString", "MultiPoint", "Polygon", "MultiLineString", "MultiPolygon"]:
+        _validate_coords(geometry_json.get("coordinates", []))
+    elif geom_type == "GeometryCollection":
+        for sub_geom in geometry_json.get("geometries", []):
+            _validate_geometry_coords(sub_geom)
+
+
 def process_file_with_gdal(file_path: str, is_directory: bool = False) -> Dict[str, Any]:
     """
-    Process geospatial file using GDAL/OGR with auto-detection
-    
+    Process geospatial file using pyogrio (bundled GDAL/OGR) with auto-detection.
+
     Supports all GDAL-supported formats: GeoJSON, Shapefile, KML, KMZ, GPX, etc.
-    
+
     Args:
-        file_path: Path to the geospatial file
-        
+        file_path: Path to the geospatial file or extracted shapefile directory
+        is_directory: Whether file_path is a directory containing a .shp file
+
     Returns:
         Dictionary with features and metadata
     """
     if not GDAL_AVAILABLE:
         raise HTTPException(
             status_code=503,
-            detail="GDAL library is not available. Please install GDAL: pip install gdal or brew install gdal (macOS)"
+            detail="Geospatial processing library (pyogrio) is not available."
         )
-    
+
     try:
-        # Use GDAL's auto-detection to open any supported format
-        # ogr.Open() automatically detects the format based on file extension and content
-        datasource = ogr.Open(file_path, 0)  # 0 = read-only
-        if datasource is None:
-            raise HTTPException(
-                status_code=400,
-                detail="Failed to open file. GDAL could not recognize the file format. "
-                       "Supported formats include: GeoJSON, Shapefile, KML, KMZ, GPX, and other GDAL-supported vector formats."
-            )
-        
-        # Get the first layer (most files have one layer)
-        layer_count = datasource.GetLayerCount()
-        if layer_count == 0:
-            raise HTTPException(status_code=400, detail="No layers found in file")
-        
-        layer = datasource.GetLayer(0)
-        if layer is None:
-            raise HTTPException(status_code=400, detail="Failed to access layer in file")
-        
-        # Get the spatial reference system (SRS) from the layer
-        source_srs = layer.GetSpatialRef()
-        
-        # Create coordinate transformation to WGS84 (EPSG:4326) if needed
-        target_srs = ogr.osr.SpatialReference()
-        target_srs.ImportFromEPSG(4326)  # WGS84
-        transform = None
-        
-        if source_srs:
-            # Log source SRS for debugging
-            try:
-                srs_wkt = source_srs.ExportToWkt()
-                logger.info(f"Source SRS detected: {srs_wkt[:200]}...")  # Log first 200 chars
-            except:
-                pass
-            
-            if not source_srs.IsSame(target_srs):
-                # Only create transformation if SRS is different from WGS84
-                try:
-                    transform = ogr.osr.CoordinateTransformation(source_srs, target_srs)
-                    logger.info("Coordinate transformation created successfully")
-                except Exception as e:
-                    logger.warning(f"Failed to create coordinate transformation: {str(e)}")
-                    transform = None
-            else:
-                logger.info("Source SRS is already WGS84, no transformation needed")
-        else:
-            logger.warning("No spatial reference system found in layer - coordinates may need manual transformation")
-        
-        feature_count = layer.GetFeatureCount()
-        
-        # Check feature count limit
+        target_path = _resolve_target_path(file_path, is_directory)
+        selected_layer, info = _select_layer_and_info(target_path)
+
+        feature_count = int(info["features"])
         if feature_count > MAX_FEATURES:
             raise HTTPException(
                 status_code=400,
                 detail=f"File contains {feature_count} features. Maximum allowed is {MAX_FEATURES} features."
             )
-        
-        # Extract all features
+
+        if feature_count == 0:
+            return {
+                "features": [],
+                "feature_count": 0,
+                "available_properties": []
+            }
+
+        transformer = _build_wgs84_transformer(info.get("crs"))
+        ogr_types = info.get("ogr_types") or []
+        ogr_subtypes = info.get("ogr_subtypes") or []
+
+        meta, _fids, geometries, field_data = pyogrio.raw.read(
+            target_path,
+            layer=selected_layer,
+            max_features=MAX_FEATURES
+        )
+
+        field_names = meta.get("fields") if meta else []
         features = []
         property_keys = set()
-        
-        layer.ResetReading()
-        feature = layer.GetNextFeature()
-        
-        while feature:
-            # Get geometry
-            geometry = feature.GetGeometryRef()
-            if geometry is None:
-                feature = layer.GetNextFeature()
-                continue
-            
-            # Clone geometry before transforming (to avoid modifying original)
-            geometry = geometry.Clone()
-            
-            # Transform geometry to WGS84 if needed
-            if transform:
-                result = geometry.Transform(transform)
-                if result != 0:  # 0 = success
-                    logger.warning(f"Coordinate transformation failed with code {result}")
-                    # Continue anyway - might still work
-            
-            # Convert to GeoJSON geometry (now in WGS84)
-            geometry_json = json.loads(geometry.ExportToJson())
-            
-            # Validate coordinates are in valid WGS84 range
-            def validate_coords(coords_list):
-                """Recursively validate coordinates are in WGS84 range"""
-                for coord in coords_list:
-                    if isinstance(coord, (list, tuple)):
-                        if len(coord) >= 2 and isinstance(coord[0], (int, float)):
-                            lon, lat = coord[0], coord[1]
-                            if not (-180 <= lon <= 180) or not (-90 <= lat <= 90):
-                                raise HTTPException(
-                                    status_code=400,
-                                    detail=f"Invalid coordinates detected (lon={lon}, lat={lat}). The file appears to be in a projected coordinate system that GDAL could not automatically transform to WGS84. Please ensure your shapefile includes a .prj file with projection information, or convert the file to WGS84 (EPSG:4326) before uploading."
-                                )
-                        elif isinstance(coord[0], (list, tuple)):
-                            # Nested coordinates (Polygon rings, MultiLineString, etc.)
-                            validate_coords(coord)
-            
-            # Validate coordinates based on geometry type
-            geom_type = geometry_json.get("type")
-            if geom_type == "Point":
-                coords = geometry_json.get("coordinates", [])
-                if len(coords) >= 2:
-                    lon, lat = coords[0], coords[1]
-                    if not (-180 <= lon <= 180) or not (-90 <= lat <= 90):
-                        logger.error(f"Invalid Point coordinates: lon={lon}, lat={lat}")
-                        raise HTTPException(
-                            status_code=400,
-                            detail=f"Invalid coordinates detected (lon={lon}, lat={lat}). The file may be in a projected coordinate system that GDAL could not automatically transform. Please ensure your shapefile includes a .prj file with projection information."
-                        )
-            elif geom_type in ["LineString", "MultiPoint"]:
-                coords = geometry_json.get("coordinates", [])
-                validate_coords(coords)
-            elif geom_type in ["Polygon", "MultiLineString", "MultiPolygon"]:
-                coords = geometry_json.get("coordinates", [])
-                validate_coords(coords)
-            
-            # Get properties
-            properties = {}
-            feature_defn = feature.GetDefnRef()
-            field_count = feature_defn.GetFieldCount()
-            
-            for i in range(field_count):
-                field_defn = feature_defn.GetFieldDefn(i)
-                field_name = field_defn.GetName()
-                field_type = field_defn.GetType()
-                
-                # Get field value based on type
-                if field_type == ogr.OFTInteger:
-                    value = feature.GetFieldAsInteger(i)
-                elif field_type == ogr.OFTInteger64:
-                    value = feature.GetFieldAsInteger64(i)
-                elif field_type == ogr.OFTReal:
-                    value = feature.GetFieldAsDouble(i)
-                elif field_type == ogr.OFTString:
-                    value = feature.GetFieldAsString(i)
-                elif field_type == ogr.OFTDate or field_type == ogr.OFTDateTime:
-                    value = feature.GetFieldAsString(i)
-                elif field_type == ogr.OFTIntegerList:
-                    value = feature.GetFieldAsIntegerList(i)
-                elif field_type == ogr.OFTRealList:
-                    value = feature.GetFieldAsDoubleList(i)
-                elif field_type == ogr.OFTStringList:
-                    value = feature.GetFieldAsStringList(i)
-                else:
-                    value = feature.GetFieldAsString(i)
-                
-                if value is not None:
-                    properties[field_name] = value
-                    property_keys.add(field_name)
-            
-            features.append(FeatureInfo(
-                geometry=geometry_json,
-                properties=properties
-            ))
-            
-            feature = layer.GetNextFeature()
-        
-        # Clean up
-        feature = None
-        layer = None
-        datasource = None
-        
+
+        if geometries is not None:
+            for row_idx, wkb in enumerate(geometries):
+                if wkb is None:
+                    continue
+
+                geom = shapely.from_wkb(wkb)
+                if transformer is not None:
+                    geom = _reproject_geometry(geom, transformer)
+
+                geometry_json = json.loads(shapely.to_geojson(geom))
+                _validate_geometry_coords(geometry_json)
+
+                properties = {}
+                for col_idx, field_name in enumerate(field_names):
+                    ogr_type = ogr_types[col_idx] if col_idx < len(ogr_types) else None
+                    ogr_subtype = ogr_subtypes[col_idx] if col_idx < len(ogr_subtypes) else None
+                    raw_value = field_data[col_idx][row_idx]
+                    value = _normalize_field_value(raw_value, ogr_type=ogr_type, ogr_subtype=ogr_subtype)
+                    if value is not None:
+                        key = str(field_name)
+                        properties[key] = value
+                        property_keys.add(key)
+
+                features.append(FeatureInfo(
+                    geometry=geometry_json,
+                    properties=properties
+                ))
+
         return {
             "features": features,
             "feature_count": len(features),
-            "available_properties": sorted(list(property_keys))
+            "available_properties": sorted(property_keys)
         }
-        
+
     except HTTPException:
         raise
+    except (DataSourceError, DataLayerError):
+        raise HTTPException(status_code=400, detail=_UNRECOGNIZED_FORMAT_DETAIL)
     except Exception as e:
-        logger.exception(f"Error processing file with GDAL: {str(e)}")
+        logger.exception(f"Error processing file with pyogrio: {str(e)}")
         raise HTTPException(
             status_code=500,
             detail=f"Failed to process file with GDAL: {str(e)}"
@@ -316,127 +378,44 @@ def process_file_with_gdal(file_path: str, is_directory: bool = False) -> Dict[s
 
 def preview_file_with_gdal(file_path: str, is_directory: bool = False) -> Dict[str, Any]:
     """
-    Preview geospatial file using GDAL/OGR - only extracts metadata, not full features
-    
+    Preview geospatial file using pyogrio (bundled GDAL/OGR) - only extracts metadata, not full features.
+
     Args:
-        file_path: Path to the geospatial file
-        
+        file_path: Path to the geospatial file or extracted shapefile directory
+        is_directory: Whether file_path is a directory containing a .shp file
+
     Returns:
         Dictionary with feature count and available properties
     """
     if not GDAL_AVAILABLE:
         raise HTTPException(
             status_code=503,
-            detail="GDAL library is not available. Please install GDAL: pip install gdal or brew install gdal (macOS)"
+            detail="Geospatial processing library (pyogrio) is not available."
         )
-    
+
     try:
-        # Use GDAL's auto-detection to open any supported format
-        # For shapefiles, if file_path is a directory, GDAL will find the .shp file
-        if is_directory:
-            # For directories (like extracted shapefiles), find the .shp file
-            shp_file = None
-            for file in os.listdir(file_path):
-                if file.lower().endswith('.shp'):
-                    shp_file = os.path.join(file_path, file)
-                    break
-            
-            if not shp_file:
-                raise HTTPException(
-                    status_code=400,
-                    detail="No .shp file found in the directory"
-                )
-            datasource = ogr.Open(shp_file, 0)  # 0 = read-only
-        else:
-            datasource = ogr.Open(file_path, 0)  # 0 = read-only
-        
-        if datasource is None:
-            raise HTTPException(
-                status_code=400,
-                detail="Failed to open file. GDAL could not recognize the file format. "
-                       "Supported formats include: GeoJSON, Shapefile, KML, KMZ, GPX, and other GDAL-supported vector formats."
-            )
-        
-        # Get the first layer
-        layer_count = datasource.GetLayerCount()
-        if layer_count == 0:
-            raise HTTPException(status_code=400, detail="No layers found in file")
-        
-        layer = datasource.GetLayer(0)
-        if layer is None:
-            raise HTTPException(status_code=400, detail="Failed to access layer in file")
-        
-        # Get the spatial reference system (SRS) from the layer
-        source_srs = layer.GetSpatialRef()
-        
-        # Create coordinate transformation to WGS84 (EPSG:4326) if needed
-        target_srs = ogr.osr.SpatialReference()
-        target_srs.ImportFromEPSG(4326)  # WGS84
-        transform = None
-        
-        if source_srs:
-            # Log source SRS for debugging
-            try:
-                srs_wkt = source_srs.ExportToWkt()
-                logger.info(f"Source SRS detected: {srs_wkt[:200]}...")  # Log first 200 chars
-            except:
-                pass
-            
-            if not source_srs.IsSame(target_srs):
-                # Only create transformation if SRS is different from WGS84
-                try:
-                    transform = ogr.osr.CoordinateTransformation(source_srs, target_srs)
-                    logger.info("Coordinate transformation created successfully")
-                except Exception as e:
-                    logger.warning(f"Failed to create coordinate transformation: {str(e)}")
-                    transform = None
-            else:
-                logger.info("Source SRS is already WGS84, no transformation needed")
-        else:
-            logger.warning("No spatial reference system found in layer - coordinates may need manual transformation")
-        
-        feature_count = layer.GetFeatureCount()
-        
-        # Check feature count limit
+        target_path = _resolve_target_path(file_path, is_directory)
+        _selected_layer, info = _select_layer_and_info(target_path)
+
+        feature_count = int(info["features"])
         if feature_count > MAX_FEATURES:
             raise HTTPException(
                 status_code=400,
                 detail=f"File contains {feature_count} features. Maximum allowed is {MAX_FEATURES} features."
             )
-        
-        # Sample a few features to extract property keys (up to 100 for performance)
-        property_keys = set()
-        layer.ResetReading()
-        sample_count = min(100, feature_count)
-        
-        for _ in range(sample_count):
-            feature = layer.GetNextFeature()
-            if feature is None:
-                break
-            
-            feature_defn = feature.GetDefnRef()
-            field_count = feature_defn.GetFieldCount()
-            
-            for i in range(field_count):
-                field_defn = feature_defn.GetFieldDefn(i)
-                field_name = field_defn.GetName()
-                property_keys.add(field_name)
-            
-            feature = None
-        
-        # Clean up
-        layer = None
-        datasource = None
-        
+
+        available_properties = sorted(str(f) for f in info["fields"]) if feature_count > 0 else []
         return {
             "feature_count": feature_count,
-            "available_properties": sorted(list(property_keys))
+            "available_properties": available_properties
         }
-        
+
     except HTTPException:
         raise
+    except (DataSourceError, DataLayerError):
+        raise HTTPException(status_code=400, detail=_UNRECOGNIZED_FORMAT_DETAIL)
     except Exception as e:
-        logger.exception(f"Error previewing file with GDAL: {str(e)}")
+        logger.exception(f"Error previewing file with pyogrio: {str(e)}")
         raise HTTPException(
             status_code=500,
             detail=f"Failed to preview file with GDAL: {str(e)}"
