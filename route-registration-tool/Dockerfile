@@ -25,14 +25,6 @@ ENV PYTHONUNBUFFERED=1 \
 # Add poetry to PATH
 ENV PATH="$POETRY_HOME/bin:$PATH"
 
-# Install system build dependencies and GDAL
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gdal-bin \
-    libgdal-dev \
-    build-essential \
-    python3-dev \
-    && rm -rf /var/lib/apt/lists/*
-
 # Install poetry via pip
 RUN pip install --no-cache-dir "poetry==${POETRY_VERSION}"
 
